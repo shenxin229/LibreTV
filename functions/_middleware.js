@@ -1,3 +1,60 @@
+function allowedDoubanCover(value) {
+  try {
+    const target = new URL(value);
+    if (target.protocol !== 'https:' || !/^img\d{1,2}\.doubanio\.com$/i.test(target.hostname) ||
+        (target.port && target.port !== '443') || target.username || target.password ||
+        !target.pathname.startsWith('/view/photo/')) return null;
+    target.hash = '';
+    return target;
+  } catch { return null; }
+}
+
+// This handler runs only after the existing signed-cookie / password check.
+async function handleDoubanCover(request) {
+  const incoming = new URL(request.url);
+  if (incoming.pathname !== '/douban-cover') return null;
+  if (!['GET', 'HEAD'].includes(request.method)) return denied('仅支持图片读取。', 405);
+  const input = incoming.searchParams.get('url') || '';
+  if (input.length > 2048) return denied('图片地址过长。', 400);
+  let target = allowedDoubanCover(input);
+  if (!target) return denied('不支持此图片地址。', 400);
+  for (let redirects = 0; redirects <= 2; redirects++) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 12000);
+    try {
+      const upstream = await fetch(target.href, {
+        method: request.method, redirect: 'manual', signal: controller.signal,
+        headers: {
+          'User-Agent': 'Mozilla/5.0', 'Referer': 'https://movie.douban.com/',
+          'Accept': 'image/avif,image/webp,image/*;q=0.8', 'Accept-Encoding': 'identity',
+        },
+      });
+      clearTimeout(timeout);
+      if ([301, 302, 303, 307, 308].includes(upstream.status)) {
+        const location = upstream.headers.get('Location');
+        if (upstream.body) await upstream.body.cancel();
+        if (!location || redirects === 2) return denied('图片重定向失败。', 502);
+        target = allowedDoubanCover(new URL(location, target).href);
+        if (!target) return denied('图片重定向地址不受支持。', 502);
+        continue;
+      }
+      const mime = (upstream.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+      if (!upstream.ok || !['image/jpeg', 'image/png', 'image/webp', 'image/avif', 'image/gif'].includes(mime)) {
+        if (upstream.body) await upstream.body.cancel();
+        return denied('豆瓣封面暂时无法加载。', 502);
+      }
+      // Stream image bytes unchanged; do not read them as text or forward
+      // upstream cookies / content-encoding headers onto the rewritten response.
+      return new Response(request.method === 'HEAD' ? null : upstream.body, { headers: {
+        'Content-Type': mime, 'Cache-Control': 'private, no-store',
+        'Vary': 'Authorization, Cookie', 'X-Content-Type-Options': 'nosniff',
+      } });
+    } catch { return denied('连接豆瓣封面失败。', 502); }
+    finally { clearTimeout(timeout); }
+  }
+  return denied('图片暂时无法加载。', 502);
+}
+
 const REQUESTED_VOD_REGISTER = "\n(function () {\n// User-requested source names, checked on 2026-12-03.\n// These are public collection APIs; content-rights authorization is not verified.\n// Wujin is omitted: it returned HTTP 403 and its help page restricts APP production use.\n// Keep PASSWORD and the existing server-side session middleware configured.\nconst CUSTOMER_SITES = {\n    vod_baofeng: {\n        name: '暴风资源',\n        api: 'https://apibfzy.com/api.php/provide/vod',\n        adult: false\n    },\n    vod_feifan: {\n        name: '非凡资源',\n        api: 'https://api.ffzyapi.com/api.php/provide/vod/from/ffm3u8',\n        adult: false\n    },\n    vod_jisu: {\n        name: '极速资源',\n        api: 'https://jszyapi.com/api.php/provide/vod/from/jsm3u8',\n        adult: false\n    },\n    vod_dytt: {\n        name: '电影天堂',\n        api: 'https://api.dyttcj.com/api.php/provide/vod/from/dyttm3u8',\n        adult: false\n    },\n    vod_360: {\n        name: '360资源',\n        api: 'https://360zyzz.com/api.php/provide/vod/from/360m3u8',\n        adult: false\n    },\n    vod_liangzi: {\n        name: '量子资源',\n        api: 'https://lzzyapi.com/api.php/provide/vod/from/lzm3u8',\n        adult: false\n    }\n};\n\nif (typeof window.extendAPISites === 'function') {\n    window.extendAPISites(CUSTOMER_SITES);\n}\n\n// Broad keywords can produce thousands of hits. Keep each search to at most\n// three pages per source so a single query does not trigger hundreds of calls.\nif (typeof API_CONFIG !== 'undefined' && API_CONFIG.search) {\n    const existingLimit = Number(API_CONFIG.search.maxPages);\n    API_CONFIG.search.maxPages = existingLimit > 0 ? Math.min(existingLimit, 3) : 3;\n}\n\nfunction enableRequestedSourcesOnce() {\n    const storageFlag = 'requestedVodSources20261203V1';\n    if (!document.getElementById('apiCheckboxes')) return;\n    try {\n        if (localStorage.getItem(storageFlag)) return;\n        const saved = JSON.parse(localStorage.getItem('selectedAPIs') || '[]');\n        const selected = Array.isArray(saved) ? [...saved] : [];\n        for (const key of Object.keys(CUSTOMER_SITES)) {\n            if (!selected.includes(key)) selected.push(key);\n        }\n        localStorage.setItem('selectedAPIs', JSON.stringify(selected));\n        if (typeof selectedAPIs !== 'undefined' && Array.isArray(selectedAPIs)) {\n            selectedAPIs.splice(0, selectedAPIs.length, ...selected);\n        }\n        if (typeof initAPICheckboxes === 'function') initAPICheckboxes();\n        if (typeof updateSelectedApiCount === 'function') updateSelectedApiCount();\n        localStorage.setItem(storageFlag, '1');\n    } catch (error) {\n        console.warn('自动选择点播源失败，可在设置中手动勾选。', error);\n    }\n}\n\n// Run after the existing page initialization; later visits respect the user's\n// own checkbox choices instead of selecting disabled sources again.\nif (document.readyState === 'loading') {\n    document.addEventListener('DOMContentLoaded', function () {\n        setTimeout(enableRequestedSourcesOnce, 0);\n    });\n} else {\n    setTimeout(enableRequestedSourcesOnce, 0);\n}\n\n})();\n";
 
 // Explicitly curated official project sources. No remote source lists are imported.
@@ -189,6 +246,9 @@ function denied(message, status) {
 async function protectedResponse(context) {
   const { request, env, next } = context;
   const password = env.PASSWORD;
+  const coverResponse = await handleDoubanCover(request);
+  if (coverResponse) return coverResponse;
+
   const libraryResponse = await handleLibraryRequest(request);
   if (libraryResponse) return libraryResponse;
 
@@ -203,12 +263,17 @@ async function protectedResponse(context) {
   headers.set('X-Content-Type-Options', 'nosniff');
 
   const pathname = new URL(request.url).pathname;
-  if (response.ok && ['/js/player.js', '/js/customer_site.js'].includes(pathname)) {
+  if (response.ok && ['/js/player.js', '/js/customer_site.js', '/js/douban.js'].includes(pathname)) {
     let script = await response.text();
     if (pathname === '/js/customer_site.js') script += OPEN_FILM_REGISTER + LIBRARY_REGISTER + REQUESTED_VOD_REGISTER;
     if (pathname === '/js/player.js') {
       if (!script.includes("type: 'm3u8',")) return denied('播放器版本不匹配，请检查部署分支。', 503);
       script = script.replace("type: 'm3u8',", "type: /\\.mp4(?:[?#]|$)/i.test(videoUrl) ? 'mp4' : 'm3u8',");
+    }
+    if (pathname === '/js/douban.js') {
+      const oldCover = 'const proxiedCoverUrl = PROXY_URL + encodeURIComponent(originalCoverUrl);';
+      if (!script.includes(oldCover)) return denied('封面组件版本不匹配。', 503);
+      script = script.replace(oldCover, "const proxiedCoverUrl = '/douban-cover?url=' + encodeURIComponent(originalCoverUrl);");
     }
     headers.set('Content-Type', 'application/javascript; charset=utf-8');
     headers.delete('Content-Length'); headers.delete('Content-Encoding'); headers.delete('ETag');
