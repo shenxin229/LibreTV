@@ -155,3 +155,5 @@ LibreTV 仅作为视频搜索与代理工具，不存储、上传或分发任何
 ## 🥇 感谢支持
 
 - **[Sharon](https://sharon.io)** · **[ZMTO](https://zmto.com)** · **[YXVM](https://yxvm.com)**
+
+部署分支：pages-legacy。
