@@ -110,29 +110,9 @@ function denied(message, status) {
   return new Response(message, { status, headers });
 }
 
-export async function onRequest(context) {
+async function protectedResponse(context) {
   const { request, env, next } = context;
   const password = env.PASSWORD;
-  if (typeof password !== 'string' || !password) {
-    return denied('管理员尚未设置 PASSWORD，请在 Cloudflare 中配置后重新部署。', 503);
-  }
-
-  let authenticated = false;
-  const authorization = request.headers.get('Authorization') || '';
-  if (/^Basic /i.test(authorization)) {
-    try {
-      const bytes = Uint8Array.from(atob(authorization.slice(6).trim()), c => c.charCodeAt(0));
-      const credentials = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-      const separator = credentials.indexOf(':');
-      if (separator >= 0 && credentials.slice(0, separator) === 'admin') {
-        authenticated = await matchesPassword(credentials.slice(separator + 1), password);
-      }
-    } catch {
-      authenticated = false;
-    }
-  }
-  if (!authenticated) return denied('请登录：用户名 admin，密码为你设置的访问密码。', 401);
-
   const testResponse = await handleOpenFilmRequest(request);
   if (testResponse) return testResponse;
 
@@ -172,5 +152,68 @@ export async function onRequest(context) {
     headers.delete('ETag');
     return new Response(html, { status: response.status, statusText: response.statusText, headers });
   }
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+
+// Signed, host-bound login sessions. No password is stored in the cookie.
+const SESSION_COOKIE = '__Host-libretv_session';
+const SESSION_SECONDS = 7 * 24 * 60 * 60;
+
+async function sessionKey(password) {
+  return crypto.subtle.importKey('raw', new TextEncoder().encode(password), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+}
+
+function sessionMessage(request, payload) {
+  return new TextEncoder().encode('libretv-login-v1\n' + new URL(request.url).origin + '\n' + payload);
+}
+
+async function createSession(request, password) {
+  const issued = Math.floor(Date.now() / 1000);
+  const nonce = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
+  const payload = `${issued}.${issued + SESSION_SECONDS}.${nonce}`;
+  const signature = await crypto.subtle.sign('HMAC', await sessionKey(password), sessionMessage(request, payload));
+  const hex = Array.from(new Uint8Array(signature), b => b.toString(16).padStart(2, '0')).join('');
+  return `${SESSION_COOKIE}=${payload}.${hex}; Path=/; Max-Age=${SESSION_SECONDS}; Secure; HttpOnly; SameSite=Lax`;
+}
+
+async function validSession(request, password) {
+  const raw = (request.headers.get('Cookie') || '').split(';').map(v => v.trim()).find(v => v.startsWith(SESSION_COOKIE + '='));
+  if (!raw) return false;
+  const token = raw.slice(SESSION_COOKIE.length + 1);
+  const match = token.match(/^(\d{10})\.(\d{10})\.([a-f0-9]{32})\.([a-f0-9]{64})$/);
+  if (!match) return false;
+  const issued = Number(match[1]), expires = Number(match[2]), now = Math.floor(Date.now() / 1000);
+  if (expires <= now || issued > now + 60 || expires - issued !== SESSION_SECONDS) return false;
+  const payload = `${match[1]}.${match[2]}.${match[3]}`;
+  const signature = Uint8Array.from(match[4].match(/../g), hex => parseInt(hex, 16));
+  try { return await crypto.subtle.verify('HMAC', await sessionKey(password), signature, sessionMessage(request, payload)); }
+  catch { return false; }
+}
+
+export async function onRequest(context) {
+  const { request, env } = context;
+  const password = env.PASSWORD;
+  if (typeof password !== 'string' || !password) return denied('管理员尚未设置 PASSWORD，请配置后重新部署。', 503);
+  let authenticated = await validSession(request, password);
+  let newSession = null;
+  if (!authenticated) {
+    const authorization = request.headers.get('Authorization') || '';
+    if (/^Basic /i.test(authorization)) {
+      try {
+        const bytes = Uint8Array.from(atob(authorization.slice(6).trim()), c => c.charCodeAt(0));
+        const credentials = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+        const separator = credentials.indexOf(':');
+        if (separator >= 0 && credentials.slice(0, separator) === 'admin') {
+          authenticated = await matchesPassword(credentials.slice(separator + 1), password);
+          if (authenticated) newSession = await createSession(request, password);
+        }
+      } catch { authenticated = false; }
+    }
+  }
+  if (!authenticated) return denied('请登录：用户名 admin，密码为你设置的访问密码。', 401);
+  const response = await protectedResponse(context);
+  const headers = new Headers(response.headers);
+  headers.set('Vary', [headers.get('Vary'), 'Cookie'].filter(Boolean).join(', '));
+  if (newSession) headers.append('Set-Cookie', newSession);
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
